@@ -1,11 +1,11 @@
 use reqwest::Url;
 
-/// Hosts a los que el cliente puede conectarse (HTTP y WebSocket). Por ahora, solo el servidor local.
-pub const ALLOWED_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]"];
+/// Hosts a los que el cliente puede conectarse (HTTP y WebSocket): el servidor desplegado y el local.
+pub const ALLOWED_HOSTS: &[&str] = &["focallbackend.onrender.com", "localhost", "127.0.0.1", "[::1]"];
 
-const DEFAULT_SERVER_URL: &str = "http://localhost:8080";
+const DEFAULT_SERVER_URL: &str = "https://focallbackend.onrender.com";
 
-/// URL base del servidor: SERVER_URL del .env, o localhost:8080 si no está.
+/// URL base del servidor: SERVER_URL del .env, o el servidor desplegado si no está.
 pub fn server_url() -> Result<Url, String> {
     dotenvy::dotenv().ok();
     check(&std::env::var("SERVER_URL").unwrap_or_else(|_| DEFAULT_SERVER_URL.into()))
