@@ -8,6 +8,7 @@ export component ChatView inherits Rectangle {
     in property <Group> current;
     callback send(string);
     callback start-call;
+    callback invite-clicked;
 
     // El chat sigue al último mensaje mientras el usuario esté abajo de todo.
     property <bool> follow: true;
@@ -48,6 +49,16 @@ export component ChatView inherits Rectangle {
                     font-weight: 600;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        size: 40px;
+                        bg: transparent;
+                        filled: false;
+                        commands: Icons.user-plus;
+                        clicked => { root.invite-clicked(); }
+                    }
                 }
                 VerticalLayout {
                     alignment: center;

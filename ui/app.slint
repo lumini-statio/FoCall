@@ -3,7 +3,7 @@ import { Group } from "components/types.slint";
 import { Sidebar } from "components/sidebar.slint";
 import { ChatView } from "components/chat-view.slint";
 import { CallView } from "components/call-view.slint";
-import { JoinCard } from "components/join-card.slint";
+import { InputCard } from "components/input-card.slint";
 import { AuthView } from "components/auth-view.slint";
 import { AccountsView } from "components/accounts-view.slint";
 import { Account } from "components/types.slint";
@@ -27,8 +27,9 @@ export component AppWindow inherits Window {
     callback send(int, string);
     // Carga los mensajes del chat si no están en memoria.
     callback open-chat(int);
-    // Rust responde poniendo join-error o llamando a joined().
-    callback join-group(string);
+    // Rust responde poniendo group-error o llamando a group-created() / invited().
+    callback create-group(string);
+    callback invite(int, string);
     // Rust responde poniendo auth-error y logged-in.
     callback login(string, string);
     callback register(string, string, string, string);
@@ -42,7 +43,9 @@ export component AppWindow inherits Window {
     callback enter-account(string);
 
     property <Group> current: groups[selected];
-    in-out property <string> join-error;
+    in-out property <string> group-error;
+    // El popup sirve para invitar al grupo actual o para crear uno.
+    property <bool> inviting;
     in-out property <string> auth-error;
 
     init => { Palette.color-scheme = ColorScheme.dark; }
@@ -55,10 +58,16 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Rust la llama cuando join-group terminó bien.
-    public function joined() {
-        join-error = "";
-        join-popup.close();
+    // Rust la llama cuando invite terminó bien.
+    public function invited() {
+        group-error = "";
+        group-popup.close();
+    }
+
+    // Rust la llama cuando create-group terminó bien: el grupo nuevo quedó arriba.
+    public function group-created() {
+        group-error = "";
+        group-popup.close();
         selected = 0;
         root.open-chat(selected);
         chat.reset();
@@ -80,8 +89,9 @@ export component AppWindow inherits Window {
                 groups: groups;
                 selected: selected;
                 add-clicked => {
-                    join-error = "";
-                    join-popup.show();
+                    group-error = "";
+                    inviting = false;
+                    group-popup.show();
                 }
                 group-clicked(i) => {
                     selected = i;
@@ -106,6 +116,11 @@ export component AppWindow inherits Window {
                     current: current;
                     send(text) => { root.send(selected, text); }
                     start-call => { in-call = true; }
+                    invite-clicked => {
+                        group-error = "";
+                        inviting = true;
+                        group-popup.show();
+                    }
                 }
 
                 // Videollamada: ocupa todo el espacio de chat
@@ -121,8 +136,8 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Popup modal para unirse a un grupo
-        join-popup := PopupWindow {
+        // Popup modal para crear un grupo o invitar al actual
+        group-popup := PopupWindow {
             x: 0;
             y: 0;
             width: root.width;
@@ -132,13 +147,23 @@ export component AppWindow inherits Window {
             // Fondo oscuro: click afuera cierra
             Rectangle {
                 background: #000000a0;
-                TouchArea { clicked => { join-popup.close(); } }
+                TouchArea { clicked => { group-popup.close(); } }
             }
 
-            JoinCard {
-                error: join-error;
-                submit(code) => { root.join-group(code); }
-                cancel => { join-popup.close(); }
+            InputCard {
+                title: inviting ? "Invitar al grupo" : "Crear un grupo";
+                hint: inviting ? "Ingresá el nickname de quien querés invitar" : "Elegí un nombre para el grupo";
+                placeholder: inviting ? "Nickname" : "Nombre del grupo";
+                action: inviting ? "Invitar" : "Crear";
+                error: group-error;
+                submit(text) => {
+                    if inviting {
+                        root.invite(selected, text);
+                    } else {
+                        root.create-group(text);
+                    }
+                }
+                cancel => { group-popup.close(); }
             }
 
             // El popup se dibuja sobre la ventana: necesita su propia animación de carga.

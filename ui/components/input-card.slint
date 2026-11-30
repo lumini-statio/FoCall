@@ -1,7 +1,11 @@
 import { LineEdit } from "std-widgets.slint";
 
-// Tarjeta del popup para unirse a un grupo
-export component JoinCard inherits Rectangle {
+// Tarjeta de popup con un campo de texto (crear grupo, invitar)
+export component InputCard inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    in property <string> placeholder;
+    in property <string> action;
     in property <string> error;
     callback submit(string);
     callback cancel;
@@ -18,20 +22,20 @@ export component JoinCard inherits Rectangle {
         padding: 20px;
         spacing: 12px;
         Text {
-            text: "Unirse a un grupo";
+            text: root.title;
             color: white;
             font-size: 18px;
             font-weight: 700;
         }
         Text {
-            text: "Ingresá el código de grupo";
+            text: root.hint;
             color: #b5bac1;
             font-size: 13px;
         }
-        code-input := LineEdit {
-            placeholder-text: "Código de grupo";
+        input := LineEdit {
+            placeholder-text: root.placeholder;
             init => { self.focus(); }
-            accepted => { root.submit(code-input.text); }
+            accepted => { root.submit(input.text); }
         }
         if error != "": Text {
             text: error;
@@ -54,10 +58,10 @@ export component JoinCard inherits Rectangle {
                 width: 96px;
                 height: 36px;
                 border-radius: 6px;
-                background: join-ta.has-hover ? #4752c4 : #5865f2;
+                background: action-ta.has-hover ? #4752c4 : #5865f2;
                 animate background { duration: 150ms; }
-                Text { text: "Unirse"; color: white; font-weight: 600; }
-                join-ta := TouchArea { clicked => { root.submit(code-input.text); } }
+                Text { text: root.action; color: white; font-weight: 600; }
+                action-ta := TouchArea { clicked => { root.submit(input.text); } }
             }
         }
     }
