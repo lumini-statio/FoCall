@@ -1,100 +1,113 @@
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
-use sea_orm::prelude::Uuid;
+use reqwest::{Method, StatusCode, redirect::Policy};
 use serde_json::{Value, json};
 
-/// Sesión de Supabase Auth. El refresh token es lo que se guarda en el keyring.
+use crate::config;
+
+/// Tokens del servidor (/auth/login). Se guardan en el keyring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tokens {
+    pub access: String,
+    pub refresh: String,
+}
+
+/// Sesión iniciada: el nickname sale de /auth/me (el de public.users, el que exige el chat).
 pub struct Session {
-    pub user_id: Uuid,
     pub nickname: String,
-    pub refresh_token: String,
+    pub tokens: Tokens,
 }
 
-fn env(name: &str) -> Result<String, String> {
-    dotenvy::dotenv().ok();
-    std::env::var(name).map_err(|_| format!("{name} no definida."))
+/// Lee los tokens de la respuesta de /auth/login o /auth/register; None si no vinieron (p. ej. falta confirmar el email).
+pub fn parse_tokens(v: &Value) -> Option<Tokens> {
+    Some(Tokens { access: v["access_token"].as_str()?.to_owned(), refresh: v["refresh_token"].as_str()?.to_owned() })
 }
 
-async fn send(path: &str, body: Value) -> Result<(reqwest::StatusCode, Value), String> {
-    let url = env("SUPABASE_URL")?;
-    let key = env("SUPABASE_PUBLISHABLE_KEY")?;
-    let res = reqwest::Client::new()
-        .post(format!("{}/auth/v1/{path}", url.trim_end_matches('/')))
-        .header("apikey", key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Sin conexión con Supabase: {e}"))?;
+async fn send(method: Method, path: &str, token: Option<&str>, body: Option<Value>) -> Result<(StatusCode, Value), String> {
+    // Sin redirecciones: podrían llevar a un host fuera de ALLOWED_HOSTS.
+    let client = reqwest::Client::builder().redirect(Policy::none()).build().map_err(|e| e.to_string())?;
+    let mut req = client.request(method, config::endpoint(path)?);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let res = req.send().await.map_err(|e| format!("Sin conexión con el servidor: {e}"))?;
     let status = res.status();
     Ok((status, res.json().await.unwrap_or_default()))
 }
 
-async fn post(path: &str, body: Value) -> Result<Value, String> {
-    let (status, v) = send(path, body).await?;
-    if status.is_success() {
-        return Ok(v);
+/// Mensaje para una respuesta fallida: el {"error"} del servidor o, si no vino, uno genérico sin detalles internos.
+/// (Un 401 sin cuerpo puede ser la api key o una excepción no manejada, que Spring redirige a /error.)
+pub fn error(status: StatusCode, v: &Value) -> String {
+    match v["error"].as_str() {
+        Some(e) => e.to_owned(),
+        None => {
+            eprintln!("Respuesta fallida sin detalle: {status}");
+            "Hubo un error, comunicarse con un administrador.".into()
+        }
     }
-    let msg = ["msg", "error_description", "message"].iter().find_map(|k| v[*k].as_str());
-    Err(msg.map_or_else(|| format!("Error de Supabase ({status})."), str::to_owned))
 }
 
-pub fn parse_session(v: &Value) -> Result<Session, String> {
-    let user = &v["user"];
-    let user_id = user["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or("Respuesta de Supabase sin usuario.")?;
-    let refresh_token = v["refresh_token"].as_str().ok_or("Respuesta de Supabase sin token.")?.to_owned();
-    // Usuarios creados fuera de la app pueden no tener nickname: se usa el email, que también es único.
-    let nickname = user["user_metadata"]["nickname"].as_str().or(user["email"].as_str()).ok_or("Respuesta de Supabase sin nickname ni email.")?.to_owned();
-    Ok(Session { user_id, nickname, refresh_token })
-}
-
-pub fn verify_token(token: &str, jwks: &JwkSet, issuer: &str) -> Result<Uuid, String> {
-    let invalid = |e: jsonwebtoken::errors::Error| format!("Access token inválido: {e}");
-    let header = jsonwebtoken::decode_header(token).map_err(invalid)?;
-    // Solo algoritmos asimétricos: un HS256 no se puede verificar con el JWKS.
-    if !matches!(header.alg, Algorithm::ES256 | Algorithm::RS256) {
-        return Err(format!("Algoritmo de token no soportado: {:?}.", header.alg));
+/// Request autenticada con el access token; devuelve el cuerpo si salió bien.
+pub async fn call(method: Method, path: &str, tokens: &Tokens, body: Value) -> Result<Value, String> {
+    let (status, v) = send(method, path, Some(&tokens.access), Some(body)).await?;
+    match status {
+        s if s.is_success() => Ok(v),
+        StatusCode::UNAUTHORIZED => Err("Tu sesión venció. Iniciá sesión de nuevo.".into()),
+        s => Err(error(s, &v)),
     }
-    let jwk = header.kid.as_deref().and_then(|k| jwks.find(k)).ok_or("Token firmado con una clave desconocida.")?;
-    let key = DecodingKey::from_jwk(jwk).map_err(invalid)?;
-    let mut validation = Validation::new(header.alg);
-    validation.set_audience(&["authenticated"]);
-    validation.set_issuer(&[issuer]);
-    let claims = jsonwebtoken::decode::<Value>(token, &key, &validation).map_err(invalid)?.claims;
-    claims["sub"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or_else(|| "Access token sin usuario.".into())
 }
 
-async fn verified(v: Value) -> Result<Session, String> {
-    let s = parse_session(&v)?;
-    let token = v["access_token"].as_str().ok_or("Respuesta de Supabase sin access token.")?;
-    let url = env("SUPABASE_JWKS_URL")?;
-    let jwks: JwkSet = async { reqwest::get(url).await?.error_for_status()?.json().await }
-        .await
-        .map_err(|e: reqwest::Error| format!("No se pudo obtener el JWKS de Supabase: {e}"))?;
-    let issuer = format!("{}/auth/v1", env("SUPABASE_URL")?.trim_end_matches('/'));
-    if verify_token(token, &jwks, &issuer)? != s.user_id {
-        return Err("El access token no corresponde al usuario.".into());
-    }
-    Ok(s)
-}
-
-pub async fn login(email: &str, password: &str) -> Result<Session, String> {
-    verified(post("token?grant_type=password", json!({ "email": email, "password": password })).await?).await
-}
-
-pub async fn register(nickname: &str, name: Option<&str>, email: &str, password: &str) -> Result<Option<Session>, String> {
-    let v = post("signup", json!({ "email": email, "password": password, "data": { "nickname": nickname, "name": name } })).await?;
-    if v["refresh_token"].is_null() { Ok(None) } else { verified(v).await.map(Some) }
-}
-
-pub async fn refresh(refresh_token: &str) -> Result<Option<Session>, String> {
-    let (status, v) = send("token?grant_type=refresh_token", json!({ "refresh_token": refresh_token })).await?;
-    // 400/403 es token inválido; otros errores (401 apikey mala, 429, 5xx) no significan que la sesión venció.
-    if matches!(status.as_u16(), 400 | 403) {
+/// Pide /auth/me con `tokens`. None si el servidor rechaza el token (401/403): la sesión venció.
+async fn me(tokens: Tokens) -> Result<Option<Session>, String> {
+    let (status, v) = send(Method::GET, "auth/me", Some(&tokens.access), None).await?;
+    if matches!(status.as_u16(), 401 | 403) {
         return Ok(None);
     }
     if !status.is_success() {
-        return Err(format!("Error de Supabase ({status})."));
+        return Err(error(status, &v));
     }
-    verified(v).await.map(Some)
+    let nickname = v["nickname"].as_str().ok_or("Respuesta del servidor sin nickname.")?.to_owned();
+    Ok(Some(Session { nickname, tokens }))
+}
+
+/// POST a `path`; si la respuesta trae tokens, completa la sesión con /auth/me.
+async fn sign(path: &str, body: Value) -> Result<Option<Session>, String> {
+    let (status, v) = send(Method::POST, path, None, Some(body)).await?;
+    if !status.is_success() {
+        return Err(error(status, &v));
+    }
+    let Some(tokens) = parse_tokens(&v) else { return Ok(None) };
+    me(tokens).await?.map(Some).ok_or_else(|| "El servidor rechazó el token recién emitido.".into())
+}
+
+pub async fn login(email: &str, password: &str) -> Result<Session, String> {
+    sign("auth/login", json!({ "email": email, "password": password })).await?.ok_or_else(|| "Respuesta del servidor sin token.".into())
+}
+
+pub async fn register(nickname: &str, name: Option<&str>, email: &str, password: &str) -> Result<Option<Session>, String> {
+    sign("auth/register", json!({ "email": email, "password": password, "nickname": nickname, "name": name })).await
+}
+
+/// Canjea el refresh token por tokens nuevos. None si el servidor lo rechaza (vencido o ya usado): hay que loguearse.
+async fn refresh(refresh_token: &str) -> Result<Option<Tokens>, String> {
+    let (status, v) = send(Method::POST, "auth/refresh", None, Some(json!({ "refreshToken": refresh_token }))).await?;
+    if matches!(status.as_u16(), 400 | 401 | 403 | 404) {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(error(status, &v));
+    }
+    parse_tokens(&v).map(Some).ok_or_else(|| "Respuesta del servidor sin token.".into())
+}
+
+/// Restaura una sesión guardada: si el access token venció, lo renueva con el refresh token. None si venció también el refresh token.
+pub async fn restore(tokens: Tokens) -> Result<Option<Session>, String> {
+    if let Some(s) = me(tokens.clone()).await? {
+        return Ok(Some(s));
+    }
+    let Some(fresh) = refresh(&tokens.refresh).await? else { return Ok(None) };
+    me(fresh).await
 }
 
 // Una entrada por cuenta, indexada por nickname (único).
@@ -102,12 +115,14 @@ fn entry(nickname: &str) -> Result<keyring::Entry, String> {
     keyring::Entry::new("jaw-jo", nickname).map_err(|e| format!("Keyring: {e}"))
 }
 
-pub fn save_token(nickname: &str, token: &str) -> Result<(), String> {
-    entry(nickname)?.set_password(token).map_err(|e| format!("Keyring: {e}"))
+pub fn save_tokens(nickname: &str, t: &Tokens) -> Result<(), String> {
+    let v = json!({ "access_token": t.access, "refresh_token": t.refresh });
+    entry(nickname)?.set_password(&v.to_string()).map_err(|e| format!("Keyring: {e}"))
 }
 
-pub fn load_token(nickname: &str) -> Option<String> {
-    entry(nickname).ok()?.get_password().ok()
+/// None si no hay tokens o tienen el formato viejo (solo el refresh token de Supabase).
+pub fn load_tokens(nickname: &str) -> Option<Tokens> {
+    parse_tokens(&serde_json::from_str(&entry(nickname).ok()?.get_password().ok()?).ok()?)
 }
 
 pub fn delete_token(nickname: &str) {

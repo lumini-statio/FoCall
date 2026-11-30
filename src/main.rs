@@ -1,63 +1,56 @@
 mod auth;
-mod cache;
-mod db;
-mod domain;
-mod join;
+mod chat;
+mod config;
+mod groups;
 mod model;
-mod outbox;
-mod repositories;
-mod services;
 mod storage;
 #[cfg(test)]
 mod tests;
 
-use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::Duration;
 
+use serde_json::Value;
 use slint::{Model, ModelRc, SharedString, VecModel};
+use tokio::sync::mpsc::{self, UnboundedSender};
 
-use domain::services::{Service, message_service::MessageService, userxgroup_service::UserXGroupService};
-use sea_orm::prelude::Uuid;
 use model::{msg, new_group, participant};
-use repositories::{group_repository::PgGroupRepository, message_repository::SqliteMessageRepository, user_repository::PgUserRepository};
-use services::{group_service::GroupServiceImpl, message_service::MessageServiceImpl, userxgroup_service::UserXGroupServiceImpl};
 
 slint::include_modules!();
+
+const DATA: &str = "data.json";
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
 
-    let rt = tokio::runtime::Runtime::new().expect("no se pudo crear el runtime de tokio");
-    // Sin base la app igual abre; el error se muestra al intentar unirse a un grupo.
-    let db = rt.block_on(db::connect()).inspect_err(|e| eprintln!("Sin conexión a la base de datos: {e}")).ok();
-    let (rt, db) = (Rc::new(rt), Rc::new(db));
-    // Usuario logueado (id de Supabase Auth) y su nickname: los setea sign_in; los usa join_group.
-    let user_id = Rc::new(Cell::new(None));
+    let rt = Rc::new(tokio::runtime::Runtime::new().expect("no se pudo crear el runtime de tokio"));
+    // Nickname del usuario logueado (el de /auth/me): lo setea sign_in; lo usa send.
     let nickname = Rc::new(RefCell::new(String::new()));
-    const DATA: &str = "data.json";
+    // Tokens vigentes de la sesión: los setea sign_in y los renueva el chat; los usan las requests de grupos.
+    let tokens: Rc<RefCell<Option<auth::Tokens>>> = Rc::default();
+    // Canal hacia el WebSocket del chat de la sesión actual.
+    let chat_tx: Rc<RefCell<Option<UnboundedSender<Value>>>> = Rc::default();
 
     // Chats como pila: el más nuevo arriba (índice 0). Se cargan de data.json al iniciar sesión.
     let groups = Rc::new(VecModel::<Group>::default());
     ui.set_groups(ModelRc::from(groups.clone()));
 
-    // Deja `s` como la única sesión: guarda su token en el keyring y borra el de las demás cuentas.
+    // Deja `s` como la única sesión: guarda sus tokens en el keyring, borra los de las demás cuentas y abre el chat.
     let sign_in = {
-        let (u, n, g) = (user_id.clone(), nickname.clone(), groups.clone());
+        let (n, tk, g, r, tx, w) = (nickname.clone(), tokens.clone(), groups.clone(), rt.clone(), chat_tx.clone(), ui.as_weak());
         Rc::new(move |s: auth::Session| -> SharedString {
-            u.set(Some(s.user_id));
             let others = storage::load_accounts(DATA.as_ref()).unwrap_or_default();
             others.iter().filter(|n| **n != s.nickname).for_each(|n| auth::delete_token(n));
-            let err = auth::save_token(&s.nickname, &s.refresh_token).and_then(|_| storage::add_account(DATA.as_ref(), &s.nickname)).err().unwrap_or_default();
+            let err = auth::save_tokens(&s.nickname, &s.tokens).and_then(|_| storage::add_account(DATA.as_ref(), &s.nickname)).err().unwrap_or_default();
             let saved = storage::load_groups(DATA.as_ref(), &s.nickname).inspect_err(|e| eprintln!("{e}")).unwrap_or_default();
-            // El color sale de la posición desde el más viejo, igual que al unirse, para que no cambie entre aperturas.
-            let mut all: Vec<_> = saved.iter().enumerate().map(|(i, (name, id))| new_group(id, name, None, COLORS[i % COLORS.len()], vec![], vec![participant("Yo", 0x5865f2, true)])).collect();
+            // El color sale de la posición desde el más viejo, para que no cambie entre aperturas.
+            let mut all: Vec<_> = saved.iter().enumerate().map(|(i, (name, id))| sidebar_group(id, name, i)).collect();
             all.reverse();
             g.set_vec(all);
-            *n.borrow_mut() = s.nickname;
+            *n.borrow_mut() = s.nickname.clone();
+            *tk.borrow_mut() = Some(s.tokens.clone());
+            // Reemplazar el canal suelta el anterior: eso cierra el WebSocket de la sesión previa.
+            *tx.borrow_mut() = Some(connect_chat(&r, &g, &tk, w.clone(), s));
             err.into()
         })
     };
@@ -65,10 +58,10 @@ fn main() -> Result<(), slint::PlatformError> {
     // Panel de cuentas: si data.json tiene cuentas, se elige una antes del login.
     let accounts = storage::load_accounts(DATA.as_ref()).inspect_err(|e| eprintln!("{e}")).unwrap_or_default();
     ui.set_choosing_account(!accounts.is_empty());
-    // Inicio automático: si una cuenta tiene token en el keyring y Supabase lo acepta, se entra sin elegir cuenta.
-    if let Some((nick, token)) = accounts.iter().find_map(|n| Some((n.clone(), auth::load_token(n)?))) {
+    // Inicio automático: si una cuenta tiene tokens en el keyring y el servidor los acepta, se entra sin elegir cuenta.
+    if let Some((nick, tokens)) = accounts.iter().find_map(|n| Some((n.clone(), auth::load_tokens(n)?))) {
         let si = sign_in.clone();
-        run_busy(&ui, &rt, async move { auth::refresh(&token).await }, move |ui, r| match r {
+        run_busy(&ui, &rt, auth::restore(tokens), move |ui, r| match r {
             Ok(Some(s)) => {
                 let e = si(s);
                 if !e.is_empty() {
@@ -82,7 +75,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     ui.set_accounts(ModelRc::new(VecModel::from(
-        accounts.iter().map(|n| Account { nickname: n.as_str().into(), signed: auth::load_token(n).is_some() }).collect::<Vec<_>>(),
+        accounts.iter().map(|n| Account { nickname: n.as_str().into(), signed: auth::load_tokens(n).is_some() }).collect::<Vec<_>>(),
     )));
 
     // Muestra el resultado de un intento de entrada: "" entra, otro texto es el error.
@@ -94,9 +87,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let (r, si, w) = (rt.clone(), sign_in.clone(), ui.as_weak());
     ui.on_enter_account(move |nick| {
         let ui = w.unwrap();
-        let Some(token) = auth::load_token(&nick) else { return auth_result(&ui, "Esa cuenta no tiene la sesión iniciada.".into()) };
+        let Some(tokens) = auth::load_tokens(&nick) else { return auth_result(&ui, "Esa cuenta no tiene la sesión iniciada.".into()) };
         let si = si.clone();
-        run_busy(&ui, &r, async move { auth::refresh(&token).await }, move |ui, res| {
+        run_busy(&ui, &r, auth::restore(tokens), move |ui, res| {
             let e = match res {
                 Ok(Some(s)) => si(s),
                 Ok(None) => session_expired(ui, &nick),
@@ -142,136 +135,120 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
-    let messages = rt.block_on(db::connect_sqlite("sqlite://messages.db?mode=rwc")).inspect_err(|e| eprintln!("Sin base de mensajes: {e}")).ok();
-    let message_service = messages.map(|db| Arc::new(MessageServiceImpl(SqliteMessageRepository(db))));
-    // Mensajes enviados (y, cuando existan, recibidos) que esperan el próximo guardado.
-    let pending = outbox::Pending::default();
-
-    let (g, u, p) = (groups.clone(), user_id.clone(), pending.clone());
+    // Se muestra recién cuando quedó en camino al servidor; el eco del propio mensaje se ignora al llegar.
+    let (g, n, tx) = (groups.clone(), nickname.clone(), chat_tx.clone());
     ui.on_send(move |group, text| {
         let text = text.trim();
-        if text.is_empty() {
-            return;
+        let Some(group) = g.row_data(group as usize).filter(|_| !text.is_empty()) else { return };
+        let sent = tx.borrow().as_ref().is_some_and(|tx| tx.send(chat::outgoing(&n.borrow(), &group.id, text)).is_ok());
+        if !sent {
+            return eprintln!("Sin conexión con el chat: el mensaje no se envió.");
         }
-        if let Some(group) = g.row_data(group as usize) {
-            messages_of(&group).push(msg("Yo", text));
-            // Los grupos de ejemplo no tienen id: sus mensajes no se guardan.
-            if let (Ok(group_id), Some(user_id)) = (Uuid::parse_str(&group.id), u.get()) {
-                p.lock().unwrap().push(domain::models::Message { id: Uuid::new_v4(), group_id, user_id, text: text.into() });
-            }
-        }
+        messages_of(&group).push(msg("Yo", text));
     });
 
-    // Cada 5 minutos, los pendientes se guardan en un hilo aparte; si el anterior sigue guardando, se espera al próximo tick.
-    let flushing: Rc<RefCell<Option<JoinHandle<()>>>> = Rc::default();
-    let save_timer = slint::Timer::default();
-    if let Some(service) = message_service.clone() {
-        let (h, p, f) = (rt.handle().clone(), pending.clone(), flushing.clone());
-        save_timer.start(slint::TimerMode::Repeated, Duration::from_secs(5 * 60), move || {
-            let mut f = f.borrow_mut();
-            if f.as_ref().is_some_and(|t| !t.is_finished()) || p.lock().unwrap().is_empty() {
-                return;
-            }
-            *f = Some(outbox::flush(h.clone(), service.clone(), p.clone()));
-        });
-    }
-
-    // Al entrar a un chat se cargan sus últimos 50 mensajes; quedan en memoria los de los últimos 3 chats abiertos.
-    let open_chats = Rc::new(RefCell::new(VecDeque::new()));
-    // Marca `id` como el chat más reciente y vacía el que sale de la memoria.
-    let touch = {
-        let (g, oc) = (groups.clone(), open_chats.clone());
-        move |id: Uuid| {
-            if let Some(old) = cache::touch(&mut oc.borrow_mut(), id, 3) {
-                let old = SharedString::from(old.to_string());
-                g.iter().filter(|x| x.id == old).for_each(|x| messages_of(&x).set_vec(vec![]));
-            }
-        }
-    };
-    let (g, r, u, p, ms, w) = (groups.clone(), rt.clone(), user_id.clone(), pending.clone(), message_service.clone(), ui.as_weak());
-    ui.on_open_chat(move |i| {
-        let Some(group) = g.row_data(i as usize) else { return };
-        // Los grupos de ejemplo no tienen id: no hay mensajes en la base.
-        let Ok(id) = Uuid::parse_str(&group.id) else { return };
-        if open_chats.borrow().contains(&id) {
-            return touch(id);
-        }
-        let Some(service) = ms.clone() else { return };
-        let (u, p, touch) = (u.clone(), p.clone(), touch.clone());
-        run_busy(&w.unwrap(), &r, async move { service.get_messages(id, 50, 0).await }, move |_, res| {
-            let loaded = match res {
-                Ok(m) => m,
-                Err(e) => return eprintln!("No se pudieron cargar los mensajes: {e}"),
-            };
-            let me = u.get();
-            // shortcut: los mensajes ajenos muestran el inicio del uuid del autor; buscar el nickname cuando haya usuarios en la UI.
-            let from = |m: &domain::models::Message| if Some(m.user_id) == me { "Yo".into() } else { m.user_id.to_string()[..8].to_owned() };
-            // Se suman los que todavía no se guardaron, sin repetir los que ya llegaron a la base.
-            let mut all: Vec<_> = loaded.into_iter().rev().collect();
-            let unsaved: Vec<_> = p.lock().unwrap().iter().filter(|m| m.group_id == id && !all.iter().any(|x| x.id == m.id)).cloned().collect();
-            all.extend(unsaved);
-            let all = &all[all.len().saturating_sub(50)..];
-            messages_of(&group).set_vec(all.iter().map(|m| msg(&from(m), &m.text)).collect::<Vec<_>>());
-            touch(id);
-        });
-    });
-
-    let handle = rt.handle().clone();
-    let group_service = (*db).clone().map(|db| Arc::new(GroupServiceImpl(PgGroupRepository(db))));
-    let userxgroup_service = (*db).clone().map(|db| Arc::new(UserXGroupServiceImpl(PgUserRepository(db))));
-    let w = ui.as_weak();
-    ui.on_join_group(move |code| {
+    let (g, r, n, tk, w) = (groups.clone(), rt.clone(), nickname.clone(), tokens.clone(), ui.as_weak());
+    ui.on_create_group(move |name| {
         let ui = w.unwrap();
-        let ids: Vec<SharedString> = groups.iter().map(|g| g.id).collect();
-        let id = match join::validate_code(&code, &ids) {
-            Ok(id) => id,
-            Err(e) => return ui.set_join_error(e.into()),
-        };
-        let (Some(gs), Some(uxg)) = (group_service.clone(), userxgroup_service.clone()) else {
-            return ui.set_join_error("Sin conexión a la base de datos.".into());
-        };
-        let Some(user) = user_id.get() else { return ui.set_join_error("Iniciá sesión para unirte a un grupo.".into()) };
-        let fut = async move {
-            let name = match gs.find_by_pk(&id).await {
-                Ok(Some(group)) => group.name,
-                Ok(None) => return Err("El grupo no existe.".to_owned()),
-                Err(e) => return Err(format!("Error de base de datos: {e}")),
-            };
-            uxg.add_relation(user, id).await.map_err(|e| format!("Error de base de datos: {e}"))?;
-            Ok(name)
-        };
-        let (groups, nickname) = (groups.clone(), nickname.clone());
-        run_busy(&ui, &rt, fut, move |ui, res| {
-            let name = match res.and_then(|name| storage::save_group(DATA.as_ref(), &nickname.borrow(), &name, &id.to_string()).map(|_| name)) {
-                Ok(name) => name,
-                Err(e) => return ui.set_join_error(e.into()),
-            };
-            groups.insert(0, new_group(&id.to_string(), &name, None, COLORS[ids.len() % COLORS.len()], vec![], vec![participant("Yo", 0x5865f2, true)]));
-            ui.invoke_joined();
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return ui.set_group_error("Ingresá un nombre.".into());
+        }
+        let Some(t) = tk.borrow().clone() else { return ui.set_group_error("Iniciá sesión para crear un grupo.".into()) };
+        let (g, n, fut_name) = (g.clone(), n.clone(), name.clone());
+        run_busy(&ui, &r, async move { groups::create(&t, &fut_name).await }, move |ui, res| {
+            match res.and_then(|id| storage::save_group(DATA.as_ref(), &n.borrow(), &name, &id).map(|_| id)) {
+                Ok(id) => {
+                    g.insert(0, sidebar_group(&id, &name, g.row_count()));
+                    ui.invoke_group_created();
+                }
+                Err(e) => ui.set_group_error(e.into()),
+            }
         });
     });
 
-    let result = ui.run();
+    // Los invitados ven el grupo cuando les llega el primer mensaje: el servidor no tiene un endpoint que liste sus grupos.
+    let w = ui.as_weak();
+    ui.on_invite(move |group, nick| {
+        let ui = w.unwrap();
+        let nick = nick.trim().to_owned();
+        if nick.is_empty() {
+            return ui.set_group_error("Ingresá un nickname.".into());
+        }
+        let (Some(group), Some(t)) = (groups.row_data(group as usize), tokens.borrow().clone()) else {
+            return ui.set_group_error("Elegí un grupo e iniciá sesión para invitar.".into());
+        };
+        let id = group.id.to_string();
+        run_busy(&ui, &rt, async move { groups::invite(&t, &nick, &id).await }, |ui, res| match res {
+            Ok(()) => ui.invoke_invited(),
+            Err(e) => ui.set_group_error(e.into()),
+        });
+    });
 
-    // Al cerrar: se espera el guardado en curso y se guarda el resto en lotes de 100, también en un hilo aparte.
-    drop(save_timer);
-    if let Some(t) = flushing.take() {
-        let _ = t.join();
-    }
-    if let Some(service) = message_service {
-        let _ = outbox::flush(handle, service, pending.clone()).join();
-    }
-    let lost = pending.lock().unwrap().len();
-    if lost > 0 {
-        eprintln!("Se perdieron {lost} mensajes que no se pudieron guardar.");
-    }
-    result
+    ui.run()
 }
 
 const COLORS: [u32; 5] = [0x3ba55d, 0xed4245, 0x9b59b6, 0xfaa61a, 0x1abc9c];
 
+/// Grupo para la barra lateral; `i` es su posición desde el más viejo (define el color).
+fn sidebar_group(id: &str, name: &str, i: usize) -> Group {
+    new_group(id, name, None, COLORS[i % COLORS.len()], vec![], vec![participant("Yo", 0x5865f2, true)])
+}
+
 fn messages_of(group: &Group) -> &VecModel<Message> {
     group.messages.as_any().downcast_ref::<VecModel<Message>>().unwrap()
+}
+
+/// Abre el WebSocket del chat de `s` en tokio y muestra en `groups` lo que llega. Devuelve el canal para enviar.
+fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, tokens: &Rc<RefCell<Option<auth::Tokens>>>, w: slint::Weak<AppWindow>, s: auth::Session) -> UnboundedSender<Value> {
+    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let url = config::ws_url();
+    rt.spawn(async move {
+        let reason = match url {
+            Ok(url) => chat::run(url.to_string(), s.tokens, out_rx, ev_tx).await,
+            Err(e) => e,
+        };
+        eprintln!("Chat terminado: {reason}");
+    });
+    let (g, tk, nick) = (groups.clone(), tokens.clone(), s.nickname);
+    let spawned = slint::spawn_local(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                // Los propios ya se mostraron al enviarlos.
+                chat::Event::Message { user, .. } if user == nick => {}
+                chat::Event::Message { user, group_id, group_name, text } => {
+                    let found = g.iter().find(|x| x.id == group_id.as_str());
+                    let group = found.unwrap_or_else(|| {
+                        // Grupo al que se unió fuera de la app: se agrega arriba y se guarda.
+                        if let Err(e) = storage::save_group(DATA.as_ref(), &nick, &group_name, &group_id) {
+                            eprintln!("{e}");
+                        }
+                        let x = sidebar_group(&group_id, &group_name, g.row_count());
+                        g.insert(0, x.clone());
+                        // El chat abierto bajó un lugar: se corrige para que siga seleccionado.
+                        if let Some(ui) = w.upgrade().filter(|ui| ui.get_selected() >= 0) {
+                            ui.set_selected(ui.get_selected() + 1);
+                        }
+                        x
+                    });
+                    messages_of(&group).push(msg(&user, &text));
+                }
+                chat::Event::Tokens(t) => {
+                    if let Err(e) = auth::save_tokens(&nick, &t) {
+                        eprintln!("{e}");
+                    }
+                    *tk.borrow_mut() = Some(t);
+                }
+                chat::Event::Error(e) => eprintln!("Error del chat: {e}"),
+                chat::Event::Refresh => {}
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("No se pudo escuchar el chat: {e}");
+    }
+    out_tx
 }
 
 /// Corre `fut` en tokio sin bloquear la UI, mostrando la animación de carga (`busy`) hasta que termina;
@@ -297,7 +274,7 @@ fn run_busy<T: Send + 'static>(ui: &AppWindow, rt: &tokio::runtime::Runtime, fut
     }
 }
 
-/// Sesión vencida: borra el token del keyring y manda al login. Devuelve el mensaje a mostrar.
+/// Sesión vencida: borra los tokens del keyring y manda al login. Devuelve el mensaje a mostrar.
 fn session_expired(ui: &AppWindow, nickname: &str) -> SharedString {
     auth::delete_token(nickname);
     ui.set_choosing_account(false);

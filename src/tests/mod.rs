@@ -1,11 +1,6 @@
-// Todos los tests del proyecto: un subdirectorio por capa y un archivo por contexto.
-mod repositories;
-mod services;
-
+// Todos los tests del proyecto: un archivo por contexto.
 mod auth;
-mod cache;
-mod db;
-mod join;
+mod chat;
+mod config;
 mod model;
-mod outbox;
 mod storage;
