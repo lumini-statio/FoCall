@@ -9,6 +9,8 @@ fn parse_works() {
     assert_eq!(parse(r#"{"token":"a","refreshToken":"r"}"#), Some(Event::Tokens(Tokens { access: "a".into(), refresh: "r".into() })));
     assert_eq!(parse(r#"{"error":"JSON inválido"}"#), Some(Event::Error("JSON inválido".into())));
     assert_eq!(parse(r#"{"user":"ana","text":"sin grupo"}"#), None);
+    assert_eq!(parse(r#"{"addedToGroup":{"id":"g2","name":"trabajo"}}"#), Some(Event::AddedToGroup { id: "g2".into(), name: "trabajo".into() }));
+    assert_eq!(parse(r#"{"addedToGroup":{"id":"g2"}}"#), None);
     assert_eq!(parse("no es json"), None);
 }
 

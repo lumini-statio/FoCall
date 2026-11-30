@@ -82,3 +82,20 @@ pub fn load_groups(path: &std::path::Path, nickname: &str) -> Result<Vec<(String
     let Some(groups) = cuenta.and_then(|c| c["groups"].as_array()) else { return Ok(vec![]) };
     Ok(groups.iter().filter_map(|g| Some((g["name"].as_str()?.to_owned(), g["id"].as_str()?.to_owned()))).collect())
 }
+
+/// Agrega a los "groups" de `nickname` los de `remote` (nombre, id) cuyo id no esté guardado. Devuelve los agregados.
+pub fn merge_groups(path: &std::path::Path, nickname: &str, remote: &[(String, String)]) -> Result<Vec<(String, String)>, String> {
+    let mut added = vec![];
+    edit(path, |data| {
+        let cuenta = account_mut(data, nickname)?;
+        let groups = cuenta.entry("groups").or_insert_with(|| json!([])).as_array_mut().ok_or("data.json inválido: \"groups\" no es una lista")?;
+        for (name, id) in remote {
+            if !groups.iter().any(|g| g["id"] == id.as_str()) && !added.iter().any(|(_, a)| a == id) {
+                groups.push(json!({ "name": name, "id": id }));
+                added.push((name.clone(), id.clone()));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(added)
+}

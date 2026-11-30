@@ -48,9 +48,9 @@ pub fn error(status: StatusCode, v: &Value) -> String {
     }
 }
 
-/// Request autenticada con el access token; devuelve el cuerpo si salió bien.
+/// Request autenticada con el access token; devuelve el cuerpo si salió bien. `body` Null no manda cuerpo.
 pub async fn call(method: Method, path: &str, tokens: &Tokens, body: Value) -> Result<Value, String> {
-    let (status, v) = send(method, path, Some(&tokens.access), Some(body)).await?;
+    let (status, v) = send(method, path, Some(&tokens.access), Some(body).filter(|b| !b.is_null())).await?;
     match status {
         s if s.is_success() => Ok(v),
         StatusCode::UNAUTHORIZED => Err("Tu sesión venció. Iniciá sesión de nuevo.".into()),

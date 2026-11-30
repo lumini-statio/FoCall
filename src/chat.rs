@@ -12,6 +12,8 @@ use crate::auth::Tokens;
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Message { user: String, group_id: String, group_name: String, text: String },
+    /// Al usuario lo agregaron a un grupo.
+    AddedToGroup { id: String, name: String },
     /// Pide renovar el token: se responde con el refresh token.
     Refresh,
     /// Tokens renovados.
@@ -32,6 +34,9 @@ pub fn parse(text: &str) -> Option<Event> {
         return Some(Event::Tokens(Tokens { access: access.into(), refresh: refresh.into() }));
     }
     let s = |x: &Value| x.as_str().map(str::to_owned);
+    if let Some(g) = v.get("addedToGroup") {
+        return Some(Event::AddedToGroup { id: s(&g["id"])?, name: s(&g["name"])? });
+    }
     Some(Event::Message { user: s(&v["user"])?, group_id: s(&v["group"]["id"])?, group_name: s(&v["group"]["name"])?, text: s(&v["text"])? })
 }
 

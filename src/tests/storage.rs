@@ -1,4 +1,4 @@
-use crate::storage::{add_account, load_accounts, load_groups, save_group};
+use crate::storage::{add_account, load_accounts, load_groups, merge_groups, save_group};
 
 #[test]
 fn save_group_works() {
@@ -52,5 +52,17 @@ fn grupos_sin_cuenta_pasan_a_la_primera_que_entra() {
     assert!(load_groups(&path, "luis").unwrap().is_empty());
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert!(v.get("groups").is_none());
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn merge_groups_agrega_solo_los_que_faltan() {
+    let path = std::env::temp_dir().join("focall-merge_groups.json");
+    let _ = std::fs::remove_file(&path);
+    save_group(&path, "ana", "a", "c1").unwrap();
+    let remote = [("a2".to_owned(), "c1".to_owned()), ("b".to_owned(), "c2".to_owned()), ("b".to_owned(), "c2".to_owned())];
+    assert_eq!(merge_groups(&path, "ana", &remote).unwrap(), [("b".to_owned(), "c2".to_owned())]);
+    assert_eq!(load_groups(&path, "ana").unwrap(), [("a".into(), "c1".into()), ("b".into(), "c2".into())]);
+    assert!(merge_groups(&path, "ana", &remote).unwrap().is_empty());
     std::fs::remove_file(&path).unwrap();
 }

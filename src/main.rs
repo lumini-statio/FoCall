@@ -72,6 +72,7 @@ fn main() -> Result<(), slint::PlatformError> {
             g.set_vec(all);
             *n.borrow_mut() = s.nickname.clone();
             *tk.borrow_mut() = Some(s.tokens.clone());
+            sync_groups(&r, &g, &n, w.clone(), &s);
             // Reemplazar el canal suelta el anterior: eso cierra el WebSocket de la sesión previa.
             *tx.borrow_mut() = Some(connect_chat(&r, &g, &tk, w.clone(), p.clone(), s));
             err.into()
@@ -261,6 +262,48 @@ fn messages_of(group: &Group) -> &VecModel<Message> {
     group.messages.as_any().downcast_ref::<VecModel<Message>>().unwrap()
 }
 
+/// El grupo `id` de la barra lateral; si no está, lo agrega arriba.
+fn show_group(g: &VecModel<Group>, w: &slint::Weak<AppWindow>, id: &str, name: &str) -> Group {
+    if let Some(x) = g.iter().find(|x| x.id == id) {
+        return x;
+    }
+    let x = sidebar_group(id, name, g.row_count());
+    g.insert(0, x.clone());
+    // El chat abierto bajó un lugar: se corrige para que siga seleccionado.
+    if let Some(ui) = w.upgrade().filter(|ui| ui.get_selected() >= 0) {
+        ui.set_selected(ui.get_selected() + 1);
+    }
+    x
+}
+
+/// Pide al servidor los grupos de `s` y agrega arriba (y a data.json) los que no estén guardados por id.
+fn sync_groups(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, current: &Rc<RefCell<String>>, w: slint::Weak<AppWindow>, s: &auth::Session) {
+    let (t, nick) = (s.tokens.clone(), s.nickname.clone());
+    let task = rt.spawn(async move { groups::of_user(&t, &nick).await });
+    let (g, cur, nick) = (groups.clone(), current.clone(), s.nickname.clone());
+    let spawned = slint::spawn_local(async move {
+        let added = match task.await {
+            Ok(Ok(remote)) => storage::merge_groups(DATA.as_ref(), &nick, &remote),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(e.to_string()),
+        };
+        let added = match added {
+            Ok(a) => a,
+            Err(e) => return eprintln!("No se pudieron sincronizar los grupos: {e}"),
+        };
+        // Se cambió de cuenta mientras tanto: la barra lateral ya es de otra.
+        if *cur.borrow() != nick {
+            return;
+        }
+        for (name, id) in &added {
+            show_group(&g, &w, id, name);
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("No se pudieron sincronizar los grupos: {e}");
+    }
+}
+
 /// Abre el WebSocket del chat de `s` en tokio y muestra en `groups` lo que llega. Devuelve el canal para enviar.
 fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, tokens: &Rc<RefCell<Option<auth::Tokens>>>, w: slint::Weak<AppWindow>, push: Push, s: auth::Session) -> UnboundedSender<Value> {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -280,21 +323,19 @@ fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, toke
                 // Los propios ya se guardaron y mostraron al enviarlos.
                 chat::Event::Message { user, .. } if user == nick => {}
                 chat::Event::Message { user, group_id, group_name, text } => {
-                    let found = g.iter().find(|x| x.id == group_id.as_str());
-                    let group = found.unwrap_or_else(|| {
-                        // Grupo al que se unió fuera de la app: se agrega arriba y se guarda.
-                        if let Err(e) = storage::save_group(DATA.as_ref(), &nick, &group_name, &group_id) {
+                    // Grupo al que se unió fuera de la app: se guarda (merge: no duplica si ya estaba).
+                    if !g.iter().any(|x| x.id == group_id.as_str()) {
+                        if let Err(e) = storage::merge_groups(DATA.as_ref(), &nick, &[(group_name.clone(), group_id.clone())]) {
                             eprintln!("{e}");
                         }
-                        let x = sidebar_group(&group_id, &group_name, g.row_count());
-                        g.insert(0, x.clone());
-                        // El chat abierto bajó un lugar: se corrige para que siga seleccionado.
-                        if let Some(ui) = w.upgrade().filter(|ui| ui.get_selected() >= 0) {
-                            ui.set_selected(ui.get_selected() + 1);
-                        }
-                        x
-                    });
-                    push(&group, &user, &text);
+                    }
+                    push(&show_group(&g, &w, &group_id, &group_name), &user, &text);
+                }
+                chat::Event::AddedToGroup { id, name } => {
+                    if let Err(e) = storage::merge_groups(DATA.as_ref(), &nick, &[(name.clone(), id.clone())]) {
+                        eprintln!("{e}");
+                    }
+                    show_group(&g, &w, &id, &name);
                 }
                 chat::Event::Tokens(t) => {
                     if let Err(e) = auth::save_tokens(&nick, &t) {
