@@ -10,8 +10,9 @@ pub fn participant(name: &str, color: u32, cam: bool) -> User {
     User { name: name.into(), initial: initial(name), color: rgb(color), cam }
 }
 
-pub fn msg(from: &str, text: &str) -> Message {
-    Message { from: from.into(), text: text.into(), mine: from == "Yo" }
+/// `time` es la hora "HH:MM" en que se envió.
+pub fn msg(from: &str, text: &str, time: &str) -> Message {
+    Message { from: from.into(), text: text.into(), time: time.into(), mine: from == "Yo" }
 }
 
 fn rgb(c: u32) -> Color {

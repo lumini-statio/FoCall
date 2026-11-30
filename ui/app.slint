@@ -25,7 +25,7 @@ export component AppWindow inherits Window {
     in-out property <bool> cam-on: true;
     in-out property <bool> mic-on: true;
     callback send(int, string);
-    // Carga los mensajes del chat si no están en memoria.
+    // Carga los últimos mensajes del chat desde messages.db.
     callback open-chat(int);
     // Rust responde poniendo group-error o llamando a group-created() / invited().
     callback create-group(string);
@@ -50,8 +50,7 @@ export component AppWindow inherits Window {
 
     init => { Palette.color-scheme = ColorScheme.dark; }
 
-    // open-chat se ignora mientras hay otra operación en curso: al terminar, se carga el chat actual.
-    // Si ya está en memoria, open-chat no consulta nada.
+    // Al terminar una operación se recarga el chat actual.
     changed busy => {
         if !busy && selected >= 0 {
             root.open-chat(selected);

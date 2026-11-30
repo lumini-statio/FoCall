@@ -2,5 +2,6 @@
 mod auth;
 mod chat;
 mod config;
+mod history;
 mod model;
 mod storage;

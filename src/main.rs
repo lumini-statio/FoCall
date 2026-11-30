@@ -2,6 +2,7 @@ mod auth;
 mod chat;
 mod config;
 mod groups;
+mod history;
 mod model;
 mod storage;
 #[cfg(test)]
@@ -19,6 +20,14 @@ use model::{msg, new_group, participant};
 slint::include_modules!();
 
 const DATA: &str = "data.json";
+const MESSAGES: &str = "messages.db";
+/// Mensajes en memoria entre todos los chats.
+const MAX_IN_MEMORY: usize = 50;
+/// Mensajes que se cargan de messages.db al entrar a un chat.
+const LOAD: usize = 30;
+
+/// Guarda un mensaje en messages.db y lo muestra: (grupo, nickname del autor, texto).
+type Push = Rc<dyn Fn(&Group, &str, &str)>;
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
@@ -35,9 +44,23 @@ fn main() -> Result<(), slint::PlatformError> {
     let groups = Rc::new(VecModel::<Group>::default());
     ui.set_groups(ModelRc::from(groups.clone()));
 
+    // Sin base de mensajes la app igual abre: los chats solo muestran lo que llega en la sesión.
+    let db = Rc::new(history::open(MESSAGES).inspect_err(|e| eprintln!("Sin base de mensajes: {e}")).ok());
+    // Ids de los chats abiertos, del más viejo al más reciente: define qué mensajes se descargan primero.
+    let opened: Rc<RefCell<Vec<SharedString>>> = Rc::default();
+    let push: Push = {
+        let (g, d, o, n) = (groups.clone(), db.clone(), opened.clone(), nickname.clone());
+        Rc::new(move |group, from, text| {
+            let saved = (*d).as_ref().map(|db| history::save(db, &group.id, from, text));
+            let time = saved.transpose().inspect_err(|e| eprintln!("No se pudo guardar el mensaje: {e}")).ok().flatten().unwrap_or_default();
+            messages_of(group).push(msg(shown(from, &n.borrow()), text, &time));
+            fit(&g, &o.borrow());
+        })
+    };
+
     // Deja `s` como la única sesión: guarda sus tokens en el keyring, borra los de las demás cuentas y abre el chat.
     let sign_in = {
-        let (n, tk, g, r, tx, w) = (nickname.clone(), tokens.clone(), groups.clone(), rt.clone(), chat_tx.clone(), ui.as_weak());
+        let (n, tk, g, r, tx, w, p) = (nickname.clone(), tokens.clone(), groups.clone(), rt.clone(), chat_tx.clone(), ui.as_weak(), push.clone());
         Rc::new(move |s: auth::Session| -> SharedString {
             let others = storage::load_accounts(DATA.as_ref()).unwrap_or_default();
             others.iter().filter(|n| **n != s.nickname).for_each(|n| auth::delete_token(n));
@@ -50,7 +73,7 @@ fn main() -> Result<(), slint::PlatformError> {
             *n.borrow_mut() = s.nickname.clone();
             *tk.borrow_mut() = Some(s.tokens.clone());
             // Reemplazar el canal suelta el anterior: eso cierra el WebSocket de la sesión previa.
-            *tx.borrow_mut() = Some(connect_chat(&r, &g, &tk, w.clone(), s));
+            *tx.borrow_mut() = Some(connect_chat(&r, &g, &tk, w.clone(), p.clone(), s));
             err.into()
         })
     };
@@ -136,7 +159,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // Se muestra recién cuando quedó en camino al servidor; el eco del propio mensaje se ignora al llegar.
-    let (g, n, tx) = (groups.clone(), nickname.clone(), chat_tx.clone());
+    let (g, n, tx, p) = (groups.clone(), nickname.clone(), chat_tx.clone(), push.clone());
     ui.on_send(move |group, text| {
         let text = text.trim();
         let Some(group) = g.row_data(group as usize).filter(|_| !text.is_empty()) else { return };
@@ -144,7 +167,26 @@ fn main() -> Result<(), slint::PlatformError> {
         if !sent {
             return eprintln!("Sin conexión con el chat: el mensaje no se envió.");
         }
-        messages_of(&group).push(msg("Yo", text));
+        let me = n.borrow().clone();
+        p(&group, &me, text);
+    });
+
+    // Al entrar a un chat se cargan sus últimos mensajes y se descargan los que sobran de los demás.
+    let (g, n) = (groups.clone(), nickname.clone());
+    ui.on_open_chat(move |i| {
+        let Some(group) = g.row_data(i as usize) else { return };
+        {
+            let mut o = opened.borrow_mut();
+            o.retain(|id| *id != group.id);
+            o.push(group.id.clone());
+        }
+        if let Some(db) = (*db).as_ref() {
+            match history::last(db, &group.id, LOAD) {
+                Ok(saved) => messages_of(&group).set_vec(saved.iter().map(|(from, text, time)| msg(shown(from, &n.borrow()), text, time)).collect::<Vec<_>>()),
+                Err(e) => eprintln!("No se pudieron cargar los mensajes: {e}"),
+            }
+        }
+        fit(&g, &opened.borrow());
     });
 
     let (g, r, n, tk, w) = (groups.clone(), rt.clone(), nickname.clone(), tokens.clone(), ui.as_weak());
@@ -195,12 +237,32 @@ fn sidebar_group(id: &str, name: &str, i: usize) -> Group {
     new_group(id, name, None, COLORS[i % COLORS.len()], vec![], vec![participant("Yo", 0x5865f2, true)])
 }
 
+/// Autor tal como se muestra: "Yo" para el usuario logueado.
+fn shown<'a>(from: &'a str, me: &str) -> &'a str {
+    if from == me { "Yo" } else { from }
+}
+
+/// Descarga los mensajes más viejos hasta que entre todos los chats queden como mucho MAX_IN_MEMORY,
+/// empezando por los chats nunca abiertos y siguiendo por los abiertos hace más tiempo (`opened`).
+fn fit(groups: &VecModel<Group>, opened: &[SharedString]) {
+    let mut gs: Vec<Group> = groups.iter().collect();
+    // None (nunca abierto) queda antes que cualquier Some.
+    gs.sort_by_key(|g| opened.iter().position(|id| *id == g.id));
+    let lens: Vec<usize> = gs.iter().map(|g| messages_of(g).row_count()).collect();
+    for (g, d) in gs.iter().zip(history::trim(&lens, MAX_IN_MEMORY)) {
+        if d > 0 {
+            let m = messages_of(g);
+            m.set_vec(m.iter().skip(d).collect::<Vec<_>>());
+        }
+    }
+}
+
 fn messages_of(group: &Group) -> &VecModel<Message> {
     group.messages.as_any().downcast_ref::<VecModel<Message>>().unwrap()
 }
 
 /// Abre el WebSocket del chat de `s` en tokio y muestra en `groups` lo que llega. Devuelve el canal para enviar.
-fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, tokens: &Rc<RefCell<Option<auth::Tokens>>>, w: slint::Weak<AppWindow>, s: auth::Session) -> UnboundedSender<Value> {
+fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, tokens: &Rc<RefCell<Option<auth::Tokens>>>, w: slint::Weak<AppWindow>, push: Push, s: auth::Session) -> UnboundedSender<Value> {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let url = config::ws_url();
@@ -215,7 +277,7 @@ fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, toke
     let spawned = slint::spawn_local(async move {
         while let Some(ev) = ev_rx.recv().await {
             match ev {
-                // Los propios ya se mostraron al enviarlos.
+                // Los propios ya se guardaron y mostraron al enviarlos.
                 chat::Event::Message { user, .. } if user == nick => {}
                 chat::Event::Message { user, group_id, group_name, text } => {
                     let found = g.iter().find(|x| x.id == group_id.as_str());
@@ -232,7 +294,7 @@ fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, toke
                         }
                         x
                     });
-                    messages_of(&group).push(msg(&user, &text));
+                    push(&group, &user, &text);
                 }
                 chat::Event::Tokens(t) => {
                     if let Err(e) = auth::save_tokens(&nick, &t) {

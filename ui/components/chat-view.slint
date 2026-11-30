@@ -109,6 +109,12 @@ export component ChatView inherits Rectangle {
                             font-size: 14px;
                             wrap: word-wrap;
                         }
+                        Text {
+                            text: m.time;
+                            color: m.mine ? #dfe1ff : #949ba4;
+                            font-size: 10px;
+                            horizontal-alignment: right;
+                        }
                     }
                 }
             }

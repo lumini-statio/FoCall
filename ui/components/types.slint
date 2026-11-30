@@ -1,4 +1,5 @@
-export struct Message { from: string, text: string, mine: bool }
+// time: hora "HH:MM" en que se envió.
+export struct Message { from: string, text: string, time: string, mine: bool }
 export struct User { name: string, initial: string, color: color, cam: bool }
 export struct Group {
     id: string,
