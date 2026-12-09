@@ -11,7 +11,8 @@ use crate::auth::Tokens;
 /// Lo que llega del WebSocket del chat.
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Message { user: String, group_id: String, group_name: String, text: String },
+    /// `sent_at`: fecha de envío según el servidor (ISO 8601, p. ej. "2026-11-29T10:00:00Z"); None si no vino.
+    Message { user: String, group_id: String, group_name: String, text: String, sent_at: Option<String> },
     /// Al usuario lo agregaron a un grupo.
     AddedToGroup { id: String, name: String },
     /// Pide renovar el token: se responde con el refresh token.
@@ -37,7 +38,7 @@ pub fn parse(text: &str) -> Option<Event> {
     if let Some(g) = v.get("addedToGroup") {
         return Some(Event::AddedToGroup { id: s(&g["id"])?, name: s(&g["name"])? });
     }
-    Some(Event::Message { user: s(&v["user"])?, group_id: s(&v["group"]["id"])?, group_name: s(&v["group"]["name"])?, text: s(&v["text"])? })
+    Some(Event::Message { user: s(&v["user"])?, group_id: s(&v["group"]["id"])?, group_name: s(&v["group"]["name"])?, text: s(&v["text"])?, sent_at: s(&v["sentAt"]) })
 }
 
 /// Mensaje a enviar a un grupo.

@@ -26,11 +26,12 @@ pub fn open(path: &str) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-/// Guarda el mensaje con la fecha y hora actuales. Devuelve la hora local "HH:MM".
-pub fn save(db: &Connection, group_id: &str, nickname: &str, text: &str) -> rusqlite::Result<String> {
+/// Guarda el mensaje con la fecha `sent_at` (ISO 8601, la del servidor), o la actual si no vino o no se entiende. Devuelve la hora local "HH:MM".
+pub fn save(db: &Connection, group_id: &str, nickname: &str, text: &str, sent_at: Option<&str>) -> rusqlite::Result<String> {
     db.query_row(
-        "INSERT INTO messages (id, group_id, nickname, text) VALUES (?1, ?2, ?3, ?4) RETURNING strftime('%H:%M', sent_at, 'localtime')",
-        params![Uuid::new_v4().to_string(), group_id, nickname, text],
+        "INSERT INTO messages (id, group_id, nickname, text, sent_at) VALUES (?1, ?2, ?3, ?4, COALESCE(datetime(?5), CURRENT_TIMESTAMP))
+        RETURNING strftime('%H:%M', sent_at, 'localtime')",
+        params![Uuid::new_v4().to_string(), group_id, nickname, text, sent_at],
         |r| r.get(0),
     )
 }

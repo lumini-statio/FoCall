@@ -26,8 +26,8 @@ const MAX_IN_MEMORY: usize = 50;
 /// Mensajes que se cargan de messages.db al entrar a un chat.
 const LOAD: usize = 30;
 
-/// Guarda un mensaje en messages.db y lo muestra: (grupo, nickname del autor, texto).
-type Push = Rc<dyn Fn(&Group, &str, &str)>;
+/// Guarda un mensaje en messages.db y lo muestra: (grupo, nickname del autor, texto, fecha de envío del servidor).
+type Push = Rc<dyn Fn(&Group, &str, &str, Option<&str>)>;
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
@@ -50,8 +50,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let opened: Rc<RefCell<Vec<SharedString>>> = Rc::default();
     let push: Push = {
         let (g, d, o, n) = (groups.clone(), db.clone(), opened.clone(), nickname.clone());
-        Rc::new(move |group, from, text| {
-            let saved = (*d).as_ref().map(|db| history::save(db, &group.id, from, text));
+        Rc::new(move |group, from, text, sent_at| {
+            let saved = (*d).as_ref().map(|db| history::save(db, &group.id, from, text, sent_at));
             let time = saved.transpose().inspect_err(|e| eprintln!("No se pudo guardar el mensaje: {e}")).ok().flatten().unwrap_or_default();
             messages_of(group).push(msg(shown(from, &n.borrow()), text, &time));
             fit(&g, &o.borrow());
@@ -169,7 +169,7 @@ fn main() -> Result<(), slint::PlatformError> {
             return eprintln!("Sin conexión con el chat: el mensaje no se envió.");
         }
         let me = n.borrow().clone();
-        p(&group, &me, text);
+        p(&group, &me, text, None);
     });
 
     // Al entrar a un chat se cargan sus últimos mensajes y se descargan los que sobran de los demás.
@@ -322,14 +322,14 @@ fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, toke
             match ev {
                 // Los propios ya se guardaron y mostraron al enviarlos.
                 chat::Event::Message { user, .. } if user == nick => {}
-                chat::Event::Message { user, group_id, group_name, text } => {
+                chat::Event::Message { user, group_id, group_name, text, sent_at } => {
                     // Grupo al que se unió fuera de la app: se guarda (merge: no duplica si ya estaba).
                     if !g.iter().any(|x| x.id == group_id.as_str()) {
                         if let Err(e) = storage::merge_groups(DATA.as_ref(), &nick, &[(group_name.clone(), group_id.clone())]) {
                             eprintln!("{e}");
                         }
                     }
-                    push(&show_group(&g, &w, &group_id, &group_name), &user, &text);
+                    push(&show_group(&g, &w, &group_id, &group_name), &user, &text, sent_at.as_deref());
                 }
                 chat::Event::AddedToGroup { id, name } => {
                     if let Err(e) = storage::merge_groups(DATA.as_ref(), &nick, &[(name.clone(), id.clone())]) {

@@ -4,7 +4,7 @@ use crate::chat::{Event, outgoing, parse};
 #[test]
 fn parse_works() {
     let m = r#"{"user":"ana","group":{"id":"g1","name":"amigos"},"text":"hola","sentAt":"2026-11-29T10:00:00Z"}"#;
-    assert_eq!(parse(m), Some(Event::Message { user: "ana".into(), group_id: "g1".into(), group_name: "amigos".into(), text: "hola".into() }));
+    assert_eq!(parse(m), Some(Event::Message { user: "ana".into(), group_id: "g1".into(), group_name: "amigos".into(), text: "hola".into(), sent_at: Some("2026-11-29T10:00:00Z".into()) }));
     assert_eq!(parse(r#"{"refresh":true}"#), Some(Event::Refresh));
     assert_eq!(parse(r#"{"token":"a","refreshToken":"r"}"#), Some(Event::Tokens(Tokens { access: "a".into(), refresh: "r".into() })));
     assert_eq!(parse(r#"{"error":"JSON inválido"}"#), Some(Event::Error("JSON inválido".into())));
