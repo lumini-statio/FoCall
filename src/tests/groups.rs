@@ -21,3 +21,12 @@ fn fields_y_admin() {
     assert!(!is_admin(&v, "luis"));
     assert!(!is_admin(&v, "otro"));
 }
+
+#[test]
+fn parse_members_con_el_formato_del_servidor() {
+    let v = json!([
+        { "id": "a92e", "nickname": "beto", "name": null, "connected": false, "admin": false },
+        { "id": "b11f", "nickname": "ana", "name": "Ana", "connected": true, "admin": true }
+    ]);
+    assert_eq!(parse_members(&v).unwrap().0, [("a92e".into(), "beto".into(), false), ("b11f".into(), "ana".into(), true)]);
+}

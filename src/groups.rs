@@ -35,7 +35,10 @@ pub type Member = (String, String, bool);
 
 /// Página `page` (desde 0) de integrantes del grupo, ordenados por nickname, y si hay más.
 pub async fn members(tokens: &Tokens, group_id: &str, page: usize) -> Result<(Vec<Member>, bool), String> {
-    parse_members(&auth::call(Method::GET, &format!("groups/{group_id}/members?page={page}&size={PAGE}"), tokens, Value::Null).await?)
+    let v = auth::call(Method::GET, &format!("groups/{group_id}/members?page={page}&size={PAGE}"), tokens, Value::Null).await?;
+    // shortcut: log temporal para ver cómo manda el servidor el flag admin; sacarlo cuando se confirme el formato.
+    eprintln!("[debug] /members: {v}");
+    parse_members(&v)
 }
 
 /// Expulsa al usuario `user_id` del grupo; el servidor exige que el del token sea admin y borra sus pendientes del grupo.
