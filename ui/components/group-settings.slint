@@ -1,0 +1,106 @@
+import { ListView } from "std-widgets.slint";
+import { Field, Member } from "types.slint";
+
+// Botón de texto de la configuración.
+component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <color> bg: #5865f2;
+    callback clicked;
+    height: 32px;
+    min-width: 96px;
+    border-radius: 6px;
+    background: ta.has-hover ? bg.darker(0.2) : bg;
+    animate background { duration: 150ms; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text { text: root.text; color: white; font-weight: 600; vertical-alignment: center; horizontal-alignment: center; }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Tarjeta de popup con los datos del grupo, sus miembros (de a páginas) y el botón para salir.
+export component GroupSettings inherits Rectangle {
+    in property <[Field]> fields;
+    in property <[Member]> members;
+    in property <bool> more-members;
+    in property <string> error;
+    callback load-more;
+    callback kick(string);
+    callback leave;
+    callback close;
+
+    width: 420px;
+    height: min(560px, card.preferred-height);
+    border-radius: 12px;
+    background: #313338;
+    drop-shadow-blur: 24px;
+    drop-shadow-color: #00000080;
+    TouchArea { } // evita que el click en la tarjeta cierre el popup
+
+    card := VerticalLayout {
+        padding: 20px;
+        spacing: 12px;
+        HorizontalLayout {
+            Text {
+                text: "Configuración del grupo";
+                color: white;
+                font-size: 18px;
+                font-weight: 700;
+                horizontal-stretch: 1;
+            }
+            TextButton {
+                text: "Cerrar";
+                bg: #4e5058;
+                clicked => { root.close(); }
+            }
+        }
+
+        for f in fields: HorizontalLayout {
+            spacing: 8px;
+            Text { text: f.key; color: #b5bac1; font-size: 13px; width: 120px; }
+            Text { text: f.value; color: white; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; }
+        }
+
+        Text {
+            text: "Miembros";
+            color: white;
+            font-size: 15px;
+            font-weight: 600;
+        }
+        ListView {
+            min-height: 120px;
+            vertical-stretch: 1;
+            for m in members: HorizontalLayout {
+                padding-top: 4px;
+                padding-bottom: 4px;
+                spacing: 8px;
+                Text { text: m.nickname; color: white; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                if m.admin: Text { text: "Admin"; color: #faa61a; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                if m.kickable: TextButton {
+                    text: "Expulsar";
+                    bg: #ed4245;
+                    clicked => { root.kick(m.id); }
+                }
+            }
+        }
+        if more-members: TextButton {
+            text: "Cargar más";
+            bg: #4e5058;
+            clicked => { root.load-more(); }
+        }
+
+        if error != "": Text {
+            text: error;
+            color: #ed4245;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+
+        TextButton {
+            text: "Salir del grupo";
+            bg: #ed4245;
+            clicked => { root.leave(); }
+        }
+    }
+}

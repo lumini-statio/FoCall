@@ -8,7 +8,7 @@ mod storage;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -215,20 +215,122 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // Los invitados ven el grupo cuando les llega el primer mensaje: el servidor no tiene un endpoint que liste sus grupos.
-    let (r, w) = (rt.clone(), ui.as_weak());
+    let (g, tk, r, w) = (groups.clone(), tokens.clone(), rt.clone(), ui.as_weak());
     ui.on_invite(move |group, nick| {
         let ui = w.unwrap();
         let nick = nick.trim().to_owned();
         if nick.is_empty() {
             return ui.set_group_error("Ingresá un nickname.".into());
         }
-        let (Some(group), Some(t)) = (groups.row_data(group as usize), tokens.borrow().clone()) else {
+        let (Some(group), Some(t)) = (g.row_data(group as usize), tk.borrow().clone()) else {
             return ui.set_group_error("Elegí un grupo e iniciá sesión para invitar.".into());
         };
         let id = group.id.to_string();
         run_busy(&ui, &r, async move { groups::invite(&t, &nick, &id).await }, |ui, res| match res {
             Ok(()) => ui.invoke_invited(),
             Err(e) => ui.set_group_error(e.into()),
+        });
+    });
+
+    // Configuración del grupo abierta: sus miembros, la próxima página a pedir y si quien mira es admin.
+    let members = Rc::new(VecModel::<Member>::default());
+    ui.set_members(ModelRc::from(members.clone()));
+    let next_page = Rc::new(Cell::new(0));
+    let admin = Rc::new(Cell::new(false));
+
+    // Pide la página `page` de miembros del grupo `i`: la 0 reemplaza la lista, las demás se agregan al final.
+    let load_members = {
+        let (g, r, n, tk, m, np, a, w) = (groups.clone(), rt.clone(), nickname.clone(), tokens.clone(), members.clone(), next_page.clone(), admin.clone(), ui.as_weak());
+        Rc::new(move |i: i32, page: usize| {
+            let ui = w.unwrap();
+            let (Some(group), Some(t)) = (g.row_data(i as usize), tk.borrow().clone()) else { return ui.set_settings_error("Iniciá sesión para ver el grupo.".into()) };
+            let id = group.id.to_string();
+            let (n, m, np, a) = (n.clone(), m.clone(), np.clone(), a.clone());
+            run_busy(&ui, &r, async move { groups::members(&t, &id, page).await }, move |ui, res| match res {
+                Ok((list, more)) => {
+                    let me = n.borrow();
+                    // El propio integrante puede aparecer en cualquier página: recién ahí se sabe que es admin.
+                    if !a.get() && list.iter().any(|(_, nick, admin)| *admin && *nick == *me) {
+                        a.set(true);
+                        for i in 0..m.row_count() {
+                            let mut x = m.row_data(i).unwrap();
+                            x.kickable = x.nickname != me.as_str() && !x.id.is_empty();
+                            m.set_row_data(i, x);
+                        }
+                    }
+                    let list = list.into_iter().map(|(id, nick, admin)| Member { kickable: a.get() && nick != *me && !id.is_empty(), id: id.into(), nickname: nick.into(), admin });
+                    if page == 0 {
+                        m.set_vec(list.collect::<Vec<_>>());
+                    } else {
+                        list.for_each(|x| m.push(x));
+                    }
+                    np.set(page + 1);
+                    ui.set_more_members(more);
+                }
+                Err(e) => ui.set_settings_error(e.into()),
+            });
+        })
+    };
+
+    let (g, r, n, tk, m, a, lm, w) = (groups.clone(), rt.clone(), nickname.clone(), tokens.clone(), members.clone(), admin.clone(), load_members.clone(), ui.as_weak());
+    ui.on_open_group_settings(move |i| {
+        let ui = w.unwrap();
+        ui.set_group_fields(ModelRc::default());
+        ui.set_more_members(false);
+        m.set_vec(vec![]);
+        a.set(false);
+        let (Some(group), Some(t)) = (g.row_data(i as usize), tk.borrow().clone()) else { return ui.set_settings_error("Iniciá sesión para ver el grupo.".into()) };
+        let id = group.id.to_string();
+        let (n, a, lm) = (n.clone(), a.clone(), lm.clone());
+        run_busy(&ui, &r, async move { groups::data(&t, &id).await }, move |ui, res| match res {
+            Ok(data) => {
+                a.set(groups::is_admin(&data, &n.borrow()));
+                let fields: Vec<_> = groups::fields(&data).into_iter().map(|(k, v)| Field { key: k.into(), value: v.into() }).collect();
+                ui.set_group_fields(ModelRc::new(VecModel::from(fields)));
+                // Los miembros se piden recién con el admin resuelto: de eso depende quién se puede expulsar.
+                lm(i, 0);
+            }
+            Err(e) => ui.set_settings_error(e.into()),
+        });
+    });
+
+    let (lm, np) = (load_members.clone(), next_page.clone());
+    ui.on_load_members(move |i| lm(i, np.get()));
+
+    let (g, r, tk, m, a, lm, w) = (groups.clone(), rt.clone(), tokens.clone(), members.clone(), admin.clone(), load_members.clone(), ui.as_weak());
+    ui.on_kick(move |i, user_id| {
+        let ui = w.unwrap();
+        // kickable ya excluye a quien mira: no se puede expulsar a sí mismo.
+        let allowed = a.get() && m.iter().any(|x| x.id == user_id && x.kickable);
+        let (Some(group), Some(t)) = (g.row_data(i as usize).filter(|_| allowed), tk.borrow().clone()) else { return ui.set_settings_error("No podés expulsar a ese usuario.".into()) };
+        let (id, user_id, lm) = (group.id.to_string(), user_id.to_string(), lm.clone());
+        run_busy(&ui, &r, async move { groups::remove_user(&t, &id, &user_id).await }, move |ui, res| match res {
+            Ok(()) => {
+                ui.set_settings_error("".into());
+                // Se vuelve a la primera página: con uno menos, las siguientes se corren un lugar.
+                lm(i, 0);
+            }
+            Err(e) => ui.set_settings_error(e.into()),
+        });
+    });
+
+    let (g, r, n, tk, w) = (groups.clone(), rt.clone(), nickname.clone(), tokens.clone(), ui.as_weak());
+    ui.on_leave_group(move |i| {
+        let ui = w.unwrap();
+        let (Some(group), Some(t)) = (g.row_data(i as usize), tk.borrow().clone()) else { return ui.set_settings_error("Iniciá sesión para salir del grupo.".into()) };
+        let id = group.id.to_string();
+        let (g, n, fut_id) = (g.clone(), n.clone(), id.clone());
+        run_busy(&ui, &r, async move { groups::exit(&t, &fut_id).await }, move |ui, res| match res {
+            Ok(()) => {
+                if let Err(e) = storage::remove_group(DATA.as_ref(), &n.borrow(), &id) {
+                    eprintln!("{e}");
+                }
+                if let Some(pos) = g.iter().position(|x| x.id == id.as_str()) {
+                    g.remove(pos);
+                }
+                ui.invoke_left_group();
+            }
+            Err(e) => ui.set_settings_error(e.into()),
         });
     });
 

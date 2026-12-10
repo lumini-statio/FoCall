@@ -99,3 +99,14 @@ pub fn merge_groups(path: &std::path::Path, nickname: &str, remote: &[(String, S
     })?;
     Ok(added)
 }
+
+/// Saca el grupo `id` de los "groups" de `nickname` (al salir del grupo).
+pub fn remove_group(path: &std::path::Path, nickname: &str, id: &str) -> Result<(), String> {
+    edit(path, |data| {
+        let cuenta = account_mut(data, nickname)?;
+        if let Some(groups) = cuenta.get_mut("groups").and_then(Value::as_array_mut) {
+            groups.retain(|g| g["id"] != id);
+        }
+        Ok(())
+    })
+}

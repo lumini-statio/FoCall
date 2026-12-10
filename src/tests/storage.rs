@@ -1,4 +1,4 @@
-use crate::storage::{add_account, load_accounts, load_groups, merge_groups, save_group};
+use crate::storage::{add_account, load_accounts, load_groups, merge_groups, remove_group, save_group};
 
 #[test]
 fn save_group_works() {
@@ -64,5 +64,18 @@ fn merge_groups_agrega_solo_los_que_faltan() {
     assert_eq!(merge_groups(&path, "ana", &remote).unwrap(), [("b".to_owned(), "c2".to_owned())]);
     assert_eq!(load_groups(&path, "ana").unwrap(), [("a".into(), "c1".into()), ("b".into(), "c2".into())]);
     assert!(merge_groups(&path, "ana", &remote).unwrap().is_empty());
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn remove_group_saca_solo_ese_grupo_de_esa_cuenta() {
+    let path = std::env::temp_dir().join("focall-remove_group.json");
+    let _ = std::fs::remove_file(&path);
+    save_group(&path, "ana", "a", "c1").unwrap();
+    save_group(&path, "ana", "b", "c2").unwrap();
+    save_group(&path, "luis", "a", "c1").unwrap();
+    remove_group(&path, "ana", "c1").unwrap();
+    assert_eq!(load_groups(&path, "ana").unwrap(), [("b".to_owned(), "c2".to_owned())]);
+    assert_eq!(load_groups(&path, "luis").unwrap(), [("a".to_owned(), "c1".to_owned())]);
     std::fs::remove_file(&path).unwrap();
 }

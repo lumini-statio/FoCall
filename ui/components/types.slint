@@ -12,3 +12,7 @@ export struct Group {
 }
 // Cuenta guardada en data.json ("cuentas").
 export struct Account { nickname: string, signed: bool }
+// Dato del grupo en la configuración: nombre del campo y valor.
+export struct Field { key: string, value: string }
+// Miembro del grupo; kickable: quien mira es admin, no es este miembro y el servidor mandó su id.
+export struct Member { id: string, nickname: string, admin: bool, kickable: bool }

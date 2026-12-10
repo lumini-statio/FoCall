@@ -8,9 +8,11 @@ import { AuthView } from "components/auth-view.slint";
 import { AccountsView } from "components/accounts-view.slint";
 import { Account } from "components/types.slint";
 import { Loading } from "components/loading.slint";
+import { GroupSettings } from "components/group-settings.slint";
+import { Field, Member } from "components/types.slint";
 
 // Re-exportados para que Rust genere los structs.
-export { Message, User, Group, Account } from "components/types.slint";
+export { Message, User, Group, Account, Field, Member } from "components/types.slint";
 
 export component AppWindow inherits Window {
     title: "DCake";
@@ -41,6 +43,16 @@ export component AppWindow inherits Window {
     in-out property <bool> choosing-account;
     // Entra con una cuenta que ya tiene la sesión iniciada. Rust responde poniendo auth-error y logged-in.
     callback enter-account(string);
+    // Configuración del grupo: open-group-settings carga datos y la primera página de miembros; load-members la siguiente.
+    // Rust responde llenando group-fields, members, more-members y settings-error; al salir llama a left-group().
+    in property <[Field]> group-fields;
+    in property <[Member]> members;
+    in property <bool> more-members;
+    in-out property <string> settings-error;
+    callback open-group-settings(int);
+    callback load-members(int);
+    callback kick(int, string);
+    callback leave-group(int);
 
     property <Group> current: groups[selected];
     in-out property <string> group-error;
@@ -61,6 +73,13 @@ export component AppWindow inherits Window {
     public function invited() {
         group-error = "";
         group-popup.close();
+    }
+
+    // Rust la llama cuando leave-group terminó bien: el grupo ya no está en la barra lateral.
+    public function left-group() {
+        settings-popup.close();
+        selected = -1;
+        in-call = false;
     }
 
     // Rust la llama cuando create-group terminó bien: el grupo nuevo quedó arriba.
@@ -120,6 +139,11 @@ export component AppWindow inherits Window {
                         inviting = true;
                         group-popup.show();
                     }
+                    settings-clicked => {
+                        settings-error = "";
+                        root.open-group-settings(selected);
+                        settings-popup.show();
+                    }
                 }
 
                 // Videollamada: ocupa todo el espacio de chat
@@ -168,6 +192,33 @@ export component AppWindow inherits Window {
             // El popup se dibuja sobre la ventana: necesita su propia animación de carga.
             if root.busy: Loading { }
         }
+    }
+
+    // Popup modal con la configuración del grupo actual
+    settings-popup := PopupWindow {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        close-policy: PopupClosePolicy.no-auto-close;
+
+        Rectangle {
+            background: #000000a0;
+            TouchArea { clicked => { settings-popup.close(); } }
+        }
+
+        GroupSettings {
+            fields: group-fields;
+            members: members;
+            more-members: more-members;
+            error: settings-error;
+            load-more => { root.load-members(selected); }
+            kick(id) => { root.kick(selected, id); }
+            leave => { root.leave-group(selected); }
+            close => { settings-popup.close(); }
+        }
+
+        if root.busy: Loading { }
     }
 
     if !logged-in && choosing-account: AccountsView {
