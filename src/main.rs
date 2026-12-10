@@ -39,6 +39,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let tokens: Rc<RefCell<Option<auth::Tokens>>> = Rc::default();
     // Canal hacia el WebSocket del chat de la sesión actual.
     let chat_tx: Rc<RefCell<Option<UnboundedSender<Value>>>> = Rc::default();
+    // Tarea de tokio de ese WebSocket: al salir se espera a que cierre la conexión.
+    let chat_task: Rc<RefCell<Option<tokio::task::JoinHandle<()>>>> = Rc::default();
 
     // Chats como pila: el más nuevo arriba (índice 0). Se cargan de data.json al iniciar sesión.
     let groups = Rc::new(VecModel::<Group>::default());
@@ -60,7 +62,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Deja `s` como la única sesión: guarda sus tokens en el keyring, borra los de las demás cuentas y abre el chat.
     let sign_in = {
-        let (n, tk, g, r, tx, w, p) = (nickname.clone(), tokens.clone(), groups.clone(), rt.clone(), chat_tx.clone(), ui.as_weak(), push.clone());
+        let (n, tk, g, r, tx, ct, w, p) = (nickname.clone(), tokens.clone(), groups.clone(), rt.clone(), chat_tx.clone(), chat_task.clone(), ui.as_weak(), push.clone());
         Rc::new(move |s: auth::Session| -> SharedString {
             let others = storage::load_accounts(DATA.as_ref()).unwrap_or_default();
             others.iter().filter(|n| **n != s.nickname).for_each(|n| auth::delete_token(n));
@@ -74,7 +76,9 @@ fn main() -> Result<(), slint::PlatformError> {
             *tk.borrow_mut() = Some(s.tokens.clone());
             sync_groups(&r, &g, &n, w.clone(), &s);
             // Reemplazar el canal suelta el anterior: eso cierra el WebSocket de la sesión previa.
-            *tx.borrow_mut() = Some(connect_chat(&r, &g, &tk, w.clone(), p.clone(), s));
+            let (sender, task) = connect_chat(&r, &g, &tk, w.clone(), p.clone(), s);
+            *tx.borrow_mut() = Some(sender);
+            *ct.borrow_mut() = Some(task);
             err.into()
         })
     };
@@ -211,7 +215,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // Los invitados ven el grupo cuando les llega el primer mensaje: el servidor no tiene un endpoint que liste sus grupos.
-    let w = ui.as_weak();
+    let (r, w) = (rt.clone(), ui.as_weak());
     ui.on_invite(move |group, nick| {
         let ui = w.unwrap();
         let nick = nick.trim().to_owned();
@@ -222,13 +226,19 @@ fn main() -> Result<(), slint::PlatformError> {
             return ui.set_group_error("Elegí un grupo e iniciá sesión para invitar.".into());
         };
         let id = group.id.to_string();
-        run_busy(&ui, &rt, async move { groups::invite(&t, &nick, &id).await }, |ui, res| match res {
+        run_busy(&ui, &r, async move { groups::invite(&t, &nick, &id).await }, |ui, res| match res {
             Ok(()) => ui.invoke_invited(),
             Err(e) => ui.set_group_error(e.into()),
         });
     });
 
-    ui.run()
+    let res = ui.run();
+    // Soltar el emisor hace que chat::run mande el Close al servidor; se espera a que lo haga antes de que el runtime se caiga con el proceso.
+    chat_tx.borrow_mut().take();
+    if let Some(task) = chat_task.borrow_mut().take() {
+        let _ = rt.block_on(tokio::time::timeout(std::time::Duration::from_secs(2), task));
+    }
+    res
 }
 
 const COLORS: [u32; 5] = [0x3ba55d, 0xed4245, 0x9b59b6, 0xfaa61a, 0x1abc9c];
@@ -304,12 +314,19 @@ fn sync_groups(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, curre
     }
 }
 
-/// Abre el WebSocket del chat de `s` en tokio y muestra en `groups` lo que llega. Devuelve el canal para enviar.
-fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, tokens: &Rc<RefCell<Option<auth::Tokens>>>, w: slint::Weak<AppWindow>, push: Push, s: auth::Session) -> UnboundedSender<Value> {
+/// Abre el WebSocket del chat de `s` en tokio y muestra en `groups` lo que llega. Devuelve el canal para enviar y la tarea del WebSocket.
+fn connect_chat(
+    rt: &tokio::runtime::Runtime,
+    groups: &Rc<VecModel<Group>>,
+    tokens: &Rc<RefCell<Option<auth::Tokens>>>,
+    w: slint::Weak<AppWindow>,
+    push: Push,
+    s: auth::Session,
+) -> (UnboundedSender<Value>, tokio::task::JoinHandle<()>) {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let url = config::ws_url();
-    rt.spawn(async move {
+    let task = rt.spawn(async move {
         let reason = match url {
             Ok(url) => chat::run(url.to_string(), s.tokens, out_rx, ev_tx).await,
             Err(e) => e,
@@ -351,7 +368,7 @@ fn connect_chat(rt: &tokio::runtime::Runtime, groups: &Rc<VecModel<Group>>, toke
     if let Err(e) = spawned {
         eprintln!("No se pudo escuchar el chat: {e}");
     }
-    out_tx
+    (out_tx, task)
 }
 
 /// Corre `fut` en tokio sin bloquear la UI, mostrando la animación de carga (`busy`) hasta que termina;
